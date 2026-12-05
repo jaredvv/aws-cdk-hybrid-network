@@ -1,0 +1,12 @@
+{
+  "app": "python app.py",
+  "watch": {
+    "include": ["**"],
+    "exclude": ["README.md", "cdk*.json", "**/__pycache__", "tests"]
+  },
+  "context": {
+    "@aws-cdk/aws-ec2:restrictDefaultSecurityGroup": true,
+    "@aws-cdk/core:enablePartitionLiterals": true,
+    "@aws-cdk/core:validateAgainstDefaultRules": true
+  }
+}
