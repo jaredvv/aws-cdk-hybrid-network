@@ -73,7 +73,7 @@ def test_spoke_traffic_defaults_to_inspection(stack, template):
     )
 
 
-def test_spokes_associate_with_spoke_table_and_propagate_to_firewall_table(stack, template):
+def test_vpcs_associate_with_spoke_table_and_everything_propagates_to_firewall_table(stack, template):
     spoke_rt = {"Ref": logical_id(stack, stack.spoke_rt)}
     firewall_rt = {"Ref": logical_id(stack, stack.firewall_rt)}
     assocs = template.find_resources(
@@ -84,9 +84,33 @@ def test_spokes_associate_with_spoke_table_and_propagate_to_firewall_table(stack
         "AWS::EC2::TransitGatewayRouteTablePropagation",
         {"Properties": {"TransitGatewayRouteTableId": firewall_rt}},
     )
-    # shared + prod + dev + VPN
-    assert len(assocs) == 4
-    assert len(props) == 4
+    assert len(assocs) == 3  # shared + prod + dev; the VPN has its own table
+    assert len(props) == 4  # shared + prod + dev + VPN
+
+
+def test_onprem_learns_only_the_cloud_supernet(stack, template):
+    """The TGW advertises the VPN's associated table to on-prem over BGP. A 0.0.0.0/0 there
+    would be advertised as a default route and could pull on-prem internet traffic into AWS."""
+    onprem_rt = {"Ref": logical_id(stack, stack.onprem_rt)}
+    (assoc,) = template.find_resources(
+        "AWS::EC2::TransitGatewayRouteTableAssociation",
+        {"Properties": {"TransitGatewayRouteTableId": onprem_rt}},
+    ).values()
+    assert "VpnAttachmentLookup" in str(assoc["Properties"]["TransitGatewayAttachmentId"])
+    routes = template.find_resources(
+        "AWS::EC2::TransitGatewayRoute", {"Properties": {"TransitGatewayRouteTableId": onprem_rt}}
+    )
+    assert [
+        (r["Properties"]["DestinationCidrBlock"], r["Properties"]["TransitGatewayAttachmentId"])
+        for r in routes.values()
+    ] == [("10.0.0.0/8", {"Ref": logical_id(stack, stack.inspection_attachment)})]
+    assert (
+        template.find_resources(
+            "AWS::EC2::TransitGatewayRouteTablePropagation",
+            {"Properties": {"TransitGatewayRouteTableId": onprem_rt}},
+        )
+        == {}
+    )
 
 
 def test_nothing_propagates_into_spoke_table(stack, template):
@@ -146,7 +170,8 @@ def test_firewall_policy_is_default_deny_in_strict_order(template):
                     "StatelessDefaultActions": ["aws:forward_to_sfe"],
                     "StatelessFragmentDefaultActions": ["aws:forward_to_sfe"],
                     "StatefulEngineOptions": {"RuleOrder": "STRICT_ORDER"},
-                    "StatefulDefaultActions": ["aws:drop_established", "aws:alert_established"],
+                    # drop_strict: drop_established would let SYNs and first UDP datagrams through
+                    "StatefulDefaultActions": ["aws:drop_strict", "aws:alert_strict"],
                 }
             )
         },
@@ -243,3 +268,62 @@ def test_resolver_inbound_endpoint_only_allows_onprem_dns(template):
         ("udp", 53, "192.168.0.0/16"),
         ("tcp", 53, "192.168.0.0/16"),
     }
+
+
+# ------------------------------------------------------- firewall decisions
+# A small evaluator for the rule set (strict order, first match wins, default drop),
+# so the tests check what actually happens to a flow, not just that a rule exists.
+
+
+def _decide(proto: str, src: str, dst: str, port: int | None) -> str:
+    import ipaddress
+
+    cfg = NetworkConfig()
+    nets = {
+        "$HOME_NET": cfg.cloud_supernet,
+        "$ONPREM_NET": cfg.onprem_cidr,
+        "$SHARED_NET": cfg.shared_cidr,
+        "$PROD_NET": "10.1.0.0/16",
+        "$DEV_NET": "10.2.0.0/16",
+    }
+
+    def in_net(ip: str, spec: str) -> bool:
+        return spec == "any" or ipaddress.ip_address(ip) in ipaddress.ip_network(nets[spec])
+
+    def port_ok(spec: str) -> bool:
+        if spec == "any":
+            return True
+        return port is not None and port in {int(p) for p in spec.strip("[]").split(",")}
+
+    for line in filter(None, SURICATA_RULES.splitlines()):
+        action, rproto, rsrc, _sport, _arrow, rdst, rdport = line.split(" (")[0].split()
+        if rproto not in ("ip", proto):
+            continue
+        if in_net(src, rsrc) and in_net(dst, rdst) and port_ok(rdport):
+            return action
+    return "drop"  # aws:drop_strict
+
+
+ONPREM, PROD, DEV, SHARED = "192.168.10.5", "10.1.0.10", "10.2.0.10", "10.0.0.53"
+
+
+@pytest.mark.parametrize(
+    ("proto", "src", "dst", "port", "expected"),
+    [
+        ("udp", ONPREM, SHARED, 53, "pass"),  # on-prem conditional forwarding to the Resolver
+        ("tcp", ONPREM, SHARED, 53, "pass"),
+        ("tcp", ONPREM, SHARED, 22, "drop"),
+        ("tcp", ONPREM, PROD, 443, "pass"),
+        ("tcp", ONPREM, PROD, 3389, "drop"),
+        ("tcp", ONPREM, DEV, 8080, "pass"),
+        ("udp", ONPREM, DEV, 8080, "drop"),
+        ("tcp", DEV, PROD, 443, "drop"),
+        ("icmp", DEV, PROD, None, "drop"),  # dev may not reach prod at all, not even ping
+        ("icmp", PROD, DEV, None, "pass"),
+        ("udp", PROD, SHARED, 53, "pass"),
+        ("tcp", DEV, SHARED, 443, "pass"),
+        ("tcp", PROD, DEV, 22, "drop"),
+    ],
+)
+def test_firewall_decisions(proto, src, dst, port, expected):
+    assert _decide(proto, src, dst, port) == expected

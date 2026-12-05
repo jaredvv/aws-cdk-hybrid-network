@@ -8,7 +8,10 @@
 Every packet between spokes, and between on-prem and the cloud, crosses the
 firewall:
 
-* Spoke route table (spokes + VPN): 0.0.0.0/0 -> inspection attachment.
+* Spoke route table (VPC spokes): 0.0.0.0/0 -> inspection attachment.
+* On-prem route table (VPN): only the cloud supernet -> inspection attachment. The
+  TGW advertises this table's routes to on-prem over BGP, so on-prem learns 10/8,
+  never a default route that could pull its internet traffic into AWS.
 * Firewall route table (inspection VPC): learns every spoke and on-prem prefix by
   propagation, so inspected traffic goes back out to the right place.
 """
@@ -243,8 +246,10 @@ class HybridNetworkStack(Stack):
                 stateless_default_actions=["aws:forward_to_sfe"],
                 stateless_fragment_default_actions=["aws:forward_to_sfe"],
                 stateful_engine_options=nfw.CfnFirewallPolicy.StatefulEngineOptionsProperty(rule_order="STRICT_ORDER"),
-                # Default deny for anything the rule group doesn't explicitly pass.
-                stateful_default_actions=["aws:drop_established", "aws:alert_established"],
+                # Default deny for anything the rule group doesn't explicitly pass. drop_strict,
+                # not drop_established: the latter lets connection-opening packets (SYNs, the
+                # first UDP datagram) through, and every rule here is L3/L4 so nothing needs them.
+                stateful_default_actions=["aws:drop_strict", "aws:alert_strict"],
                 stateful_rule_group_references=[
                     nfw.CfnFirewallPolicy.StatefulRuleGroupReferenceProperty(
                         resource_arn=rules.attr_rule_group_arn, priority=100
@@ -358,11 +363,26 @@ class HybridNetworkStack(Stack):
         lookup.node.add_dependency(vpn)
         attachment_id = lookup.get_response_field("TransitGatewayAttachments.0.TransitGatewayAttachmentId")
 
+        # Its own table: whatever is in the VPN's associated table is advertised to
+        # on-prem over BGP, so it holds only the cloud supernet, not 0.0.0.0/0.
+        self.onprem_rt = ec2.CfnTransitGatewayRouteTable(
+            self,
+            "OnPremRouteTable",
+            transit_gateway_id=self.tgw.ref,
+            tags=[{"key": "Name", "value": "on-prem"}],
+        )
+        ec2.CfnTransitGatewayRoute(
+            self,
+            "OnPremCloudToInspection",
+            transit_gateway_route_table_id=self.onprem_rt.ref,
+            destination_cidr_block=cfg.cloud_supernet,
+            transit_gateway_attachment_id=self.inspection_attachment.ref,
+        )
         ec2.CfnTransitGatewayRouteTableAssociation(
             self,
             "VpnAssociation",
             transit_gateway_attachment_id=attachment_id,
-            transit_gateway_route_table_id=self.spoke_rt.ref,
+            transit_gateway_route_table_id=self.onprem_rt.ref,
         )
         ec2.CfnTransitGatewayRouteTablePropagation(
             self,
@@ -410,11 +430,13 @@ class HybridNetworkStack(Stack):
 
 
 SURICATA_RULES = """\
+drop ip $DEV_NET any -> $PROD_NET any (msg:"dev may not reach prod"; sid:1000003; rev:1;)
 pass icmp $ONPREM_NET any -> $HOME_NET any (msg:"on-prem ICMP to cloud"; sid:1000001; rev:1;)
 pass icmp $HOME_NET any -> $HOME_NET any (msg:"ICMP between VPCs"; sid:1000002; rev:1;)
-drop ip $DEV_NET any -> $PROD_NET any (msg:"dev may not reach prod"; sid:1000003; rev:1;)
 pass tcp $ONPREM_NET any -> $PROD_NET [22,443] (flow:to_server; msg:"on-prem to prod SSH/HTTPS"; sid:1000004; rev:1;)
 pass tcp $ONPREM_NET any -> $DEV_NET any (flow:to_server; msg:"on-prem to dev"; sid:1000005; rev:1;)
 pass tcp $HOME_NET any -> $SHARED_NET [53,443] (flow:to_server; msg:"spokes to shared services"; sid:1000006; rev:1;)
 pass udp $HOME_NET any -> $SHARED_NET 53 (msg:"spokes to shared DNS"; sid:1000007; rev:1;)
+pass tcp $ONPREM_NET any -> $SHARED_NET 53 (flow:to_server; msg:"on-prem DNS to Resolver inbound"; sid:1000008; rev:1;)
+pass udp $ONPREM_NET any -> $SHARED_NET 53 (msg:"on-prem DNS to Resolver inbound"; sid:1000009; rev:1;)
 """
