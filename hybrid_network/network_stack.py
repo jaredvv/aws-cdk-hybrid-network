@@ -1,6 +1,7 @@
 """Hub-and-spoke hybrid network with centralized inspection.
 
     on-prem ──VPN/BGP──┐
+    on-prem ──DX/BGP───┤   (optional: DX gateway + transit VIF, DX primary / VPN backup)
     prod VPC ──────────┤
     dev VPC  ──────────┼── Transit Gateway ── inspection VPC (AWS Network Firewall)
     shared VPC ────────┘
@@ -9,11 +10,14 @@ Every packet between spokes, and between on-prem and the cloud, crosses the
 firewall:
 
 * Spoke route table (VPC spokes): 0.0.0.0/0 -> inspection attachment.
-* On-prem route table (VPN): only the cloud supernet -> inspection attachment. The
-  TGW advertises this table's routes to on-prem over BGP, so on-prem learns 10/8,
-  never a default route that could pull its internet traffic into AWS.
+* On-prem route table (VPN and DX gateway): only the cloud supernet -> inspection
+  attachment. The TGW advertises this table's routes to on-prem over the VPN, so on-prem
+  learns 10/8, never a default route that could pull its internet traffic into AWS. Over
+  DX, on-prem learns the association's allowed prefixes instead, set to the same 10/8.
 * Firewall route table (inspection VPC): learns every spoke and on-prem prefix by
-  propagation, so inspected traffic goes back out to the right place.
+  propagation, so inspected traffic goes back out to the right place. With DX and VPN
+  both up, it holds the on-prem prefix twice and the TGW picks DX: for the same prefix,
+  DX-gateway-propagated routes rank above VPN-propagated ones.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from aws_cdk import (
 from constructs import Construct
 
 from .config import NetworkConfig
+from .direct_connect import DirectConnectAttachment
 
 TGW_SUBNETS = "tgw"
 WORKLOAD_SUBNETS = "workload"
@@ -103,8 +108,13 @@ class HybridNetworkStack(Stack):
             transit_gateway_attachment_id=self.inspection_attachment.ref,
         )
 
+        self._outputs()
+        if config.onprem_attached:
+            self.onprem_rt = self._onprem_route_table()
         if config.onprem_public_ip:
             self.vpn = self._site_to_site_vpn()
+        if config.direct_connect:
+            self.direct_connect = self._direct_connect()
 
         self._dns()
 
@@ -340,56 +350,15 @@ class HybridNetworkStack(Stack):
             transit_gateway_id=self.tgw.ref,
             type="ipsec.1",
             static_routes_only=False,  # BGP over both tunnels, ECMP on the TGW side
+            vpn_tunnel_options_specifications=[
+                ec2.CfnVPNConnection.VpnTunnelOptionsSpecificationProperty(tunnel_inside_cidr=cidr)
+                for cidr in cfg.vpn_tunnel_inside_cidrs
+            ],
             tags=[{"key": "Name", "value": "on-prem"}],
         )
 
-        # CloudFormation doesn't return the TGW attachment a VPN creates, so
-        # look it up to place it in the right route tables.
-        lookup_call = cr.AwsSdkCall(
-            service="EC2",
-            action="describeTransitGatewayAttachments",
-            parameters={"Filters": [{"Name": "resource-id", "Values": [vpn.ref]}]},
-            physical_resource_id=cr.PhysicalResourceId.of(vpn.ref),
-            output_paths=["TransitGatewayAttachments.0.TransitGatewayAttachmentId"],
-        )
-        lookup = cr.AwsCustomResource(
-            self,
-            "VpnAttachmentLookup",
-            on_create=lookup_call,
-            on_update=lookup_call,
-            policy=cr.AwsCustomResourcePolicy.from_sdk_calls(resources=cr.AwsCustomResourcePolicy.ANY_RESOURCE),
-            install_latest_aws_sdk=False,
-        )
-        lookup.node.add_dependency(vpn)
-        attachment_id = lookup.get_response_field("TransitGatewayAttachments.0.TransitGatewayAttachmentId")
-
-        # Its own table: whatever is in the VPN's associated table is advertised to
-        # on-prem over BGP, so it holds only the cloud supernet, not 0.0.0.0/0.
-        self.onprem_rt = ec2.CfnTransitGatewayRouteTable(
-            self,
-            "OnPremRouteTable",
-            transit_gateway_id=self.tgw.ref,
-            tags=[{"key": "Name", "value": "on-prem"}],
-        )
-        ec2.CfnTransitGatewayRoute(
-            self,
-            "OnPremCloudToInspection",
-            transit_gateway_route_table_id=self.onprem_rt.ref,
-            destination_cidr_block=cfg.cloud_supernet,
-            transit_gateway_attachment_id=self.inspection_attachment.ref,
-        )
-        ec2.CfnTransitGatewayRouteTableAssociation(
-            self,
-            "VpnAssociation",
-            transit_gateway_attachment_id=attachment_id,
-            transit_gateway_route_table_id=self.onprem_rt.ref,
-        )
-        ec2.CfnTransitGatewayRouteTablePropagation(
-            self,
-            "VpnPropagation",
-            transit_gateway_attachment_id=attachment_id,
-            transit_gateway_route_table_id=self.firewall_rt.ref,
-        )
+        attachment_id = self._lookup_attachment("VpnAttachmentLookup", vpn, vpn.ref, "vpn")
+        self._attach_onprem("Vpn", attachment_id)
 
         CfnOutput(
             self,
@@ -398,6 +367,106 @@ class HybridNetworkStack(Stack):
             description="Download the device config for this VPN in the VPC console",
         )
         return vpn
+
+    # ---------------------------------------------------------------- on-prem
+
+    def _onprem_route_table(self) -> ec2.CfnTransitGatewayRouteTable:
+        # Its own table: whatever is in the VPN's associated table is advertised to
+        # on-prem over BGP, so it holds only the cloud supernet, not 0.0.0.0/0.
+        table = ec2.CfnTransitGatewayRouteTable(
+            self,
+            "OnPremRouteTable",
+            transit_gateway_id=self.tgw.ref,
+            tags=[{"key": "Name", "value": "on-prem"}],
+        )
+        ec2.CfnTransitGatewayRoute(
+            self,
+            "OnPremCloudToInspection",
+            transit_gateway_route_table_id=table.ref,
+            destination_cidr_block=self.config.cloud_supernet,
+            transit_gateway_attachment_id=self.inspection_attachment.ref,
+        )
+        return table
+
+    def _attach_onprem(self, prefix: str, attachment_id: str) -> None:
+        """Associate an on-prem attachment (VPN or DX gateway) with the on-prem table and
+        propagate its BGP routes into the firewall table, never into spokes or on-prem."""
+        ec2.CfnTransitGatewayRouteTableAssociation(
+            self,
+            f"{prefix}Association",
+            transit_gateway_attachment_id=attachment_id,
+            transit_gateway_route_table_id=self.onprem_rt.ref,
+        )
+        ec2.CfnTransitGatewayRouteTablePropagation(
+            self,
+            f"{prefix}Propagation",
+            transit_gateway_attachment_id=attachment_id,
+            transit_gateway_route_table_id=self.firewall_rt.ref,
+        )
+
+    def _lookup_attachment(self, construct_id: str, depends_on, resource_id: str, resource_type: str) -> str:
+        # CloudFormation doesn't return the TGW attachment a VPN or DX gateway association
+        # creates, so look it up to place it in the right route tables.
+        call = cr.AwsSdkCall(
+            service="EC2",
+            action="describeTransitGatewayAttachments",
+            parameters={
+                "Filters": [
+                    {"Name": "resource-id", "Values": [resource_id]},
+                    {"Name": "resource-type", "Values": [resource_type]},
+                    {"Name": "transit-gateway-id", "Values": [self.tgw.ref]},
+                ]
+            },
+            physical_resource_id=cr.PhysicalResourceId.of(resource_id),
+            output_paths=["TransitGatewayAttachments.0.TransitGatewayAttachmentId"],
+        )
+        lookup = cr.AwsCustomResource(
+            self,
+            construct_id,
+            on_create=call,
+            on_update=call,
+            policy=cr.AwsCustomResourcePolicy.from_sdk_calls(resources=cr.AwsCustomResourcePolicy.ANY_RESOURCE),
+            install_latest_aws_sdk=False,
+        )
+        lookup.node.add_dependency(depends_on)
+        return lookup.get_response_field("TransitGatewayAttachments.0.TransitGatewayAttachmentId")
+
+    # ---------------------------------------------------------- Direct Connect
+
+    def _direct_connect(self) -> DirectConnectAttachment:
+        cfg = self.config
+        dx = DirectConnectAttachment(
+            self, "DirectConnect", tgw=self.tgw, config=cfg.direct_connect, onprem_asn=cfg.onprem_bgp_asn
+        )
+        attachment_id = self._lookup_attachment(
+            "DxAttachmentLookup",
+            dx.association,
+            dx.gateway.attr_direct_connect_gateway_id,
+            "direct-connect-gateway",
+        )
+        self._attach_onprem("Dx", attachment_id)
+
+        CfnOutput(self, "DxGatewayId", value=dx.gateway.attr_direct_connect_gateway_id)
+        CfnOutput(self, "DxGatewayAsn", value=str(cfg.direct_connect.gateway_asn))
+        CfnOutput(self, "DxAllowedPrefixes", value=",".join(cfg.direct_connect.allowed_prefixes))
+        CfnOutput(self, "DxVifVlan", value=str(cfg.direct_connect.vlan))
+        CfnOutput(self, "DxVifAmazonAddress", value=cfg.direct_connect.amazon_address)
+        CfnOutput(self, "DxVifCustomerAddress", value=cfg.direct_connect.customer_address)
+        if dx.vif:
+            CfnOutput(self, "DxTransitVifId", value=dx.vif.attr_virtual_interface_id)
+        return dx
+
+    # ---------------------------------------------------------------- outputs
+
+    def _outputs(self) -> None:
+        # Literal values the on-prem config generator reads (see onprem_config.py).
+        cfg = self.config
+        CfnOutput(self, "TgwAsn", value=str(cfg.tgw_asn))
+        CfnOutput(self, "OnPremBgpAsn", value=str(cfg.onprem_bgp_asn))
+        CfnOutput(self, "OnPremCidr", value=cfg.onprem_cidr)
+        CfnOutput(self, "CloudSupernet", value=cfg.cloud_supernet)
+        if cfg.onprem_public_ip:
+            CfnOutput(self, "VpnTunnelInsideCidrs", value=",".join(cfg.vpn_tunnel_inside_cidrs))
 
     # ------------------------------------------------------------------- DNS
 

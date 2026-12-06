@@ -1,2 +1,2 @@
-aws-cdk-lib>=2.160.0,<3
+aws-cdk-lib>=2.278.0,<3  # oldest version tested with the Direct Connect L1 constructs
 constructs>=10.0.0,<11
