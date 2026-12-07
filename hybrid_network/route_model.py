@@ -26,7 +26,11 @@ from enum import IntEnum
 
 
 class Source(IntEnum):
-    """TGW route source, in AWS's priority order (lower value wins for the same prefix)."""
+    """TGW route source, in AWS's priority order (lower value wins for the same prefix).
+
+    Only the sources this design uses; AWS also ranks system (1:1 NAT), VPN concentrator and
+    Client VPN routes, which slot in without changing the DX/VPN order.
+    """
 
     STATIC = 1
     PREFIX_LIST = 2

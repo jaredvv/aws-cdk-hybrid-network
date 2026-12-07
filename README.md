@@ -51,14 +51,14 @@ Off by default. `-c direct_connect=true` adds a Direct Connect gateway (ASN 6460
 | on-prem → AWS advertises | `192.168.0.0/16`, AS path prepended ×3, MED 200 | `192.168.0.0/16`, MED 100 |
 | Lands in TGW table | firewall table (propagated) | firewall table (propagated) |
 
-The DX gateway attachment is placed exactly like the VPN: associated with the on-prem table and propagating only into the firewall table, so DX traffic is inspected too (**verified**). The allowed prefixes must equal the on-prem table's routes (**verified**): if DX advertised a /16 and the VPN the /8, on-prem would send traffic for that /16 over DX and the rest over the VPN, whatever the policy says. A default route or anything outside the cloud supernet in allowed prefixes is rejected at synth time, as are colliding ASNs (**verified**). That DX advertises allowed prefixes rather than the TGW table is from the AWS docs.
+The DX gateway attachment is placed exactly like the VPN: associated with the on-prem table and propagating only into the firewall table, so DX traffic is inspected too (**verified**). The allowed prefixes must equal the on-prem table's routes (**verified**): if DX advertised a /16 and the VPN the /8, on-prem would send traffic for that /16 over DX and the rest over the VPN, whatever the policy says. Allowed prefixes that differ from what the VPN advertises (a more specific prefix, an extra one, a default route, anything outside the cloud supernet) are rejected at synth time, as are colliding ASNs (**verified**). That DX advertises allowed prefixes rather than the TGW table is from the AWS docs.
 
 ### Route preference on the TGW (AWS → on-prem)
 
 With both up, the firewall table holds `192.168.0.0/16` twice. From AWS's documented TGW route evaluation order (**AWS docs**; the model in [`route_model.py`](hybrid_network/route_model.py) encodes it and its tests are **verified** against the model, not against a TGW):
 
 1. **Longest prefix** first, across all sources.
-2. Same prefix: by **source**: static > prefix-list > VPC-propagated > **DX-gateway-propagated** > Connect > VPN over DX > **VPN-propagated** > peering.
+2. Same prefix: by **source**: static > prefix-list > VPC-propagated > **DX-gateway-propagated** > Connect > VPN over DX > **VPN-propagated** > peering. (The AWS list has a few more sources, such as system routes for 1:1 NAT and Client VPN; the model leaves out ones this design doesn't use.)
 3. Only **within one source**: shorter AS path, then lower MED (default 0 on DX, 100 on VPN), then eBGP over iBGP.
 4. Still tied: ECMP over VPN tunnels (ECMP is on); over DX only if the AS path is identical.
 
@@ -91,9 +91,9 @@ python -m hybrid_network.onprem_config --template cdk.out/HybridNetwork.template
 | DX circuit or BGP down | DX routes withdrawn; the VPN routes become active, ECMP over both tunnels. A backup route only becomes active once the DX route is no longer advertised (**AWS docs**) | DX route withdrawn; VPN routes (local-pref 100), `maximum-paths 2` |
 | DX restored | DX route re-propagated and preferred again (failback is automatic, no dampening) | DX preferred again |
 
-- **Detection time** decides the outage. BFD on the VIF (rendered: 300 ms × 3) detects a dead link in about a second; without it, the BGP hold timer (commonly 90 s on DX) is the upper bound. The VPN peers use the 10 s / 30 s timers that AWS's generated VPN configs use.
+- **Detection time** decides the outage. BFD on the VIF (rendered for IOS-XE as 300 ms × 3; the FRR config enables BFD with its default profile) detects a dead link in about a second; without it, the BGP hold timer (commonly 90 s on DX) is the upper bound. The VPN peers use the 10 s / 30 s timers that AWS's generated VPN configs use.
 - **Stateful firewall:** the AWS Network Firewall sits after the TGW for both paths, and appliance mode keeps a flow on one AZ, so a DX → VPN switch doesn't change which firewall endpoint sees the flow. Existing flows should survive; an on-prem stateful firewall that sees the return traffic arrive on a different interface may not.
-- **MTU:** the VIF runs 8500, the VPN about 1400 after IPsec overhead. Flows that relied on jumbo frames over DX need working path MTU discovery or MSS clamping (rendered: `ip tcp adjust-mss 1379` on the tunnels) after failover.
+- **MTU:** the VIF runs 8500, the VPN about 1400 after IPsec overhead. Flows that relied on jumbo frames over DX need working path MTU discovery or MSS clamping (the IOS-XE render sets `ip tcp adjust-mss 1379` on the tunnels; FRR has no MSS setting, so on a Linux router that needs an iptables `TCPMSS` rule, which the FRR render doesn't include) after failover.
 - **Asymmetry:** both directions fail over independently. Briefly during convergence, or permanently if prefixes differ between paths, traffic can go out over DX and return over the VPN.
 
 ## Security policy

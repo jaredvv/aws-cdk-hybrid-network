@@ -168,6 +168,12 @@ def test_vpn_tunnel_inside_cidrs_are_fixed(dx_template):
         ({"onprem_bgp_asn": 64600}, "ASNs must all differ"),
         ({"direct_connect": DirectConnectConfig(allowed_prefixes=("0.0.0.0/0",))}, "default route"),
         ({"direct_connect": DirectConnectConfig(allowed_prefixes=("172.16.0.0/12",))}, "outside the cloud supernet"),
+        ({"direct_connect": DirectConnectConfig(allowed_prefixes=("10.1.0.0/16",))}, "must equal the VPN"),
+        ({"direct_connect": DirectConnectConfig(allowed_prefixes=())}, "must equal the VPN"),
+        (
+            {"direct_connect": DirectConnectConfig(allowed_prefixes=("10.0.0.0/8", "10.1.0.0/16"))},
+            "must equal the VPN",
+        ),
     ],
 )
 def test_config_rejects_unsafe_dx_settings(overrides, message):

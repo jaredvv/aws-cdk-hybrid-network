@@ -273,6 +273,8 @@ def test_resolver_inbound_endpoint_only_allows_onprem_dns(template):
 # ------------------------------------------------------- firewall decisions
 # A small evaluator for the rule set (strict order, first match wins, default drop),
 # so the tests check what actually happens to a flow, not just that a rule exists.
+# It decides the packet that opens a flow; replies are left to the stateful engine's
+# flow tracking (a passed flow's return traffic isn't re-evaluated), which isn't modelled here.
 
 
 def _decide(proto: str, src: str, dst: str, port: int | None) -> str:

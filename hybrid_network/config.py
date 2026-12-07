@@ -95,6 +95,12 @@ class NetworkConfig:
                 )
             if not net.subnet_of(ipaddress.ip_network(self.cloud_supernet)):
                 raise ValueError(f"allowed prefix {prefix} is outside the cloud supernet {self.cloud_supernet}")
+        if set(dx.allowed_prefixes) != {self.cloud_supernet}:
+            # The VPN advertises the cloud supernet. A more specific prefix over DX would win on
+            # prefix length for part of the range and split traffic whatever the BGP policy says.
+            raise ValueError(
+                f"allowed_prefixes {list(dx.allowed_prefixes)} must equal the VPN's [{self.cloud_supernet}]"
+            )
 
     @property
     def onprem_attached(self) -> bool:
